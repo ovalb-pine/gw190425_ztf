@@ -49,8 +49,7 @@ blind_region:
   center_dec: "+13d21m"
   half_ra_arcmin: 45
   half_dec_arcmin: 25
-# Noise alone gives ~5000-8000 peaks >= 3 sigma per quadrant.  Keep objects seen in >= blind_min_epochs
-# exposures, plus single-epoch ones brighter than blind_single_epoch_snr_min (null = no such exception).
+
 blind_min_epochs: 1
 blind_single_epoch_snr_min: 3.0
 stage3_full_frame_cutouts: true

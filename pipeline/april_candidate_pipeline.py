@@ -1223,6 +1223,21 @@ def stage2_triplets(
         complete_df = pd.concat([cached_complete, complete_df], ignore_index=True)
         if "image_path" in complete_df.columns:
             complete_df = complete_df.drop_duplicates(subset=["image_path"], keep="last").reset_index(drop=True)
+    if full_frames and not manifest_df.empty and {"status", "sci_path", "ref_path", "image_path"}.issubset(manifest_df.columns):
+        # Without the sci AND ref full frame of an exposure there is no triplet, hence no BRAAI score:
+        # its detections would silently drop out of the search (e.g. frames of later nights that were never downloaded).
+        partial = manifest_df[manifest_df["status"] == "partial"]
+        if not partial.empty:
+            sci_missing = ~partial["sci_path"].map(lambda v: Path(str(v)).exists())
+            ref_missing = ~partial["ref_path"].map(lambda v: Path(str(v)).exists())
+            exposures = partial["image_path"].map(lambda v: Path(str(v)).name).value_counts()
+            message = (
+                f"{len(partial)} of {len(manifest_df)} detections ({len(exposures)} exposures) have no sci/ref full frame "
+                f"on disk (sci missing: {int(sci_missing.sum())}, ref missing: {int(ref_missing.sum())}), cannot be scored "
+                f"by BRAAI and DROP OUT of the search. Download the sci/ref frames of e.g.: {list(exposures.index[:5])}"
+            )
+            logging.warning(message)
+            tqdm.write("WARNING: " + message)
     write_csv(manifest_df, manifest_path)
     write_csv(complete_df, objects_path)
     return manifest_df, complete_df
@@ -1854,12 +1869,19 @@ def stage3_pretrigger_magnitude(
             if not {"zg", "zr", "zi"}.issubset(post_filters):
                 download_post_needed[obj] = True
 
+    # Light-curve points measured on the full frames (a table: one row per candidate x exposure).
+    forced_df = None
+    forced_names: set = set()
+    forced_obj_idx: dict = {}
+    forced_cache: dict = {}
     if (download_needed or download_post_needed) and full_frame_cutouts:
-        # Full-frame route: area-level metadata, each exposure downloaded once, cutouts made locally.
+        # Full-frame route: area-level metadata, each exposure downloaded once, every candidate measured on the
+        # full frame.  Stamps (cutout files) are only written if full_frame_write_stamps is on.
         from ztf_downloads.full_frame_cutouts import FullFrameConfig, run_full_frame_cutouts
 
         ff = dict(full_frame_cutouts)
-        cutout_root = ensure_dir(Path(ff.pop("cutout_root", out_dir / "cutouts")))
+        ff.setdefault("min_valid_pixel", float(min_valid_pixel))
+        cutout_root = Path(ff.pop("cutout_root", out_dir / "cutouts"))
         frame_cache = Path(ff.pop("frame_cache", out_dir / "full_frames"))
         local_roots = [diff_root, *[Path(r) for r in ff.pop("local_roots", [])]]
         target_rows = []
@@ -1880,12 +1902,12 @@ def stage3_pretrigger_magnitude(
                 }
             )
         logging.info(
-            "Making missing pre/post-trigger cutouts from full frames for %s objects (%s pre, %s post)",
+            "Measuring pre/post-trigger points on full frames for %s objects (%s pre, %s post)",
             len(target_rows),
             len(download_needed),
             len(download_post_needed),
         )
-        run_full_frame_cutouts(
+        full_frame_stats = run_full_frame_cutouts(
             pd.DataFrame(target_rows, columns=["object_id", "row_label", "ra", "dec", "need_pre", "need_post"]),
             pre_window=(window_start, trigger),
             post_window=(posttrigger_window_start, posttrigger_window_end),
@@ -1893,22 +1915,36 @@ def stage3_pretrigger_magnitude(
             work_dir=out_dir / "full_frame_meta",
             parse_filefracday=_parse_filefracday_datetime,
         )
-        diff_index = collect_diff_index(cutout_root)
-        if diff_index.empty:
-            work = pd.DataFrame(
-                {
-                    "image_path": pd.Series(dtype=str),
-                    "object_id": pd.Series(dtype=str),
-                    "obs_date": pd.Series(dtype="datetime64[ns]"),
-                    "filter": pd.Series(dtype=str),
-                    "ra": pd.Series(dtype=float),
-                    "dec": pd.Series(dtype=float),
-                }
-            )
+        empty_work = pd.DataFrame(
+            {
+                "image_path": pd.Series(dtype=str),
+                "object_id": pd.Series(dtype=str),
+                "obs_date": pd.Series(dtype="datetime64[ns]"),
+                "filter": pd.Series(dtype=str),
+                "ra": pd.Series(dtype=float),
+                "dec": pd.Series(dtype=float),
+            }
+        )
+        if ff.get("measure", True):
+            # The measurement table IS the list of images to use: no files needed.
+            records = full_frame_stats.get("records")
+            if records is None or records.empty:
+                work = empty_work
+            else:
+                forced_df = records.copy()
+                forced_df["object_id"] = forced_df["object_id"].astype(str).map(normalize_object_id)
+                work = forced_df[["image_path", "object_id", "ra", "dec", "filter", "filefracday", "field", "ccdid", "qid"]].copy()
+                work["obs_date"] = work["image_path"].map(_parse_obs_date)
+                forced_names = {Path(str(item)).name for item in work["image_path"]}
+                forced_obj_idx = forced_df.groupby("object_id").indices
         else:
-            work = diff_index.copy()
-            work["object_id"] = work["object_id"].map(normalize_object_id)
-            work["obs_date"] = work["image_path"].map(_parse_obs_date)
+            diff_index = collect_diff_index(cutout_root)
+            if diff_index.empty:
+                work = empty_work
+            else:
+                work = diff_index.copy()
+                work["object_id"] = work["object_id"].map(normalize_object_id)
+                work["obs_date"] = work["image_path"].map(_parse_obs_date)
         work_by_object = {object_id: group for object_id, group in work.groupby("object_id", sort=False)}
     elif download_needed or download_post_needed:
         logging.info(
@@ -2235,11 +2271,57 @@ def stage3_pretrigger_magnitude(
         for object_id, group in posttrigger.groupby("object_id", sort=False)
     }
 
+    def _forced_record(path: Path, object_id: str):
+        """The full-frame measurement for this (object, exposure), or None. Rows are expanded one
+        object at a time, so 600k points are never held in memory as dicts."""
+        if forced_df is None:
+            return None
+        rows = forced_cache.get(object_id)
+        if rows is None:
+            forced_cache.clear()
+            idx = forced_obj_idx.get(object_id)
+            rows = {}
+            if idx is not None:
+                sub = forced_df.iloc[idx]
+                rows = {Path(str(name)).name: rec for name, rec in zip(sub["image_path"], sub.to_dict("records"))}
+            forced_cache[object_id] = rows
+        return rows.get(path.name)
+
+    def _record_for(path: Path, object_id: str) -> dict:
+        """One light-curve point.
+
+        Full-frame route: the forced matched-filter measurement made on the full frame (the same
+        statistic the blind search detects with, evaluated at the candidate's position; detection at
+        ``snr_threshold``, otherwise a sigma upper limit from the same maps).  Otherwise: the old
+        aperture measurement on the cutout.  Stage-1 values are reused for exposures stage 1 detected.
+        """
+        forced = _forced_record(path, object_id)
+        if forced is not None:
+            record_dict = dict(forced)
+            record_dict["image_path"] = str(path)
+            record_dict = _reuse_stage1_significance(path, object_id, record_dict)
+            record_dict["stage3_coordinate_source"] = "forced full-frame matched filter"
+            return record_dict
+        image_center, coordinate_source = _measurement_center(path, object_id)
+        record = process_difference_image(
+            path,
+            sigma=sigma,
+            maxiters=maxiters,
+            min_valid_pixel=min_valid_pixel,
+            center_x=image_center[0] if image_center is not None else None,
+            center_y=image_center[1] if image_center is not None else None,
+            recenter=False,
+        )
+        record_dict = record.__dict__.copy()
+        record_dict = _reuse_stage1_significance(path, object_id, record_dict)
+        record_dict["stage3_coordinate_source"] = coordinate_source
+        return record_dict
+
     image_rows = []
     object_rows = []
     measurement_progress = tqdm(
         total=len(pretrigger) + len(posttrigger),
-        desc="Measuring stage-3 cutouts",
+        desc="Collecting stage-3 light-curve points",
         unit="image",
         dynamic_ncols=True,
     )
@@ -2259,22 +2341,10 @@ def stage3_pretrigger_magnitude(
         post_records = []
         for _, row in _progress_rows(object_post):
             path = Path(row["image_path"])
-            if not path.exists():
+            if not path.exists() and path.name not in forced_names:
                 continue
             try:
-                image_center, coordinate_source = _measurement_center(path, object_id)
-                record = process_difference_image(
-                    path,
-                    sigma=sigma,
-                    maxiters=maxiters,
-                    min_valid_pixel=min_valid_pixel,
-                    center_x=image_center[0] if image_center is not None else None,
-                    center_y=image_center[1] if image_center is not None else None,
-                    recenter=False,
-                )
-                record_dict = record.__dict__.copy()
-                record_dict = _reuse_stage1_significance(path, object_id, record_dict)
-                record_dict["stage3_coordinate_source"] = coordinate_source
+                record_dict = _record_for(path, object_id)
             except Exception as exc:
                 image_rows.append({"object_id": object_id, "image_path": str(path), "status": f"error: {exc}"})
                 continue
@@ -2294,22 +2364,10 @@ def stage3_pretrigger_magnitude(
         pre_records = []
         for _, row in _progress_rows(group):
             path = Path(row["image_path"])
-            if not path.exists():
+            if not path.exists() and path.name not in forced_names:
                 continue
             try:
-                image_center, coordinate_source = _measurement_center(path, object_id)
-                record = process_difference_image(
-                    path,
-                    sigma=sigma,
-                    maxiters=maxiters,
-                    min_valid_pixel=min_valid_pixel,
-                    center_x=image_center[0] if image_center is not None else None,
-                    center_y=image_center[1] if image_center is not None else None,
-                    recenter=False,
-                )
-                record_dict = record.__dict__.copy()
-                record_dict = _reuse_stage1_significance(path, object_id, record_dict)
-                record_dict["stage3_coordinate_source"] = coordinate_source
+                record_dict = _record_for(path, object_id)
             except Exception as exc:
                 image_rows.append({"object_id": object_id, "image_path": str(path), "status": f"error: {exc}"})
                 continue
@@ -4005,6 +4063,11 @@ def _full_frame_cutouts_config(config: dict, stage3_dir: Path) -> dict | None:
         "cutout_workers": int(config.get("full_frame_cutout_workers", 4)),
         "frame_cache": resolve_cli_path(config.get("full_frame_cache", stage3_dir / "full_frames")),
         "cutout_root": resolve_cli_path(config.get("stage3_cutout_root", stage3_dir / "cutouts")),
+        # measurement on the full frame: the SAME detection threshold as the blind search
+        "measure": bool(config.get("full_frame_measure", True)),
+        "write_stamps": bool(config.get("full_frame_write_stamps", False)),
+        "snr_threshold": float(config.get("snr_threshold", 3.0)),
+        "upper_limit_sigma": None if config.get("upper_limit_sigma") is None else float(config["upper_limit_sigma"]),
     }
     extra = config.get("full_frame_roots") or []
     cfg["local_roots"] = [resolve_cli_path(r) for r in extra]

@@ -13,6 +13,11 @@ full_frame_max_frames: 3000                 # safety stop: more frames than this
 full_frame_download_workers: 4
 full_frame_cutout_workers: 4
 cutout_size_arcsec: 240
+# Light-curve points are measured on the FULL frame with the blind search's matched-filter statistic at the
+# candidate position (detection at snr_threshold, otherwise a sigma upper limit); the cutouts are stamps only.
+full_frame_measure: true
+full_frame_write_stamps: false              # stamps (cutout files) are only for looking at: nothing downstream reads them
+# upper_limit_sigma: 3.0                    # default: snr_threshold
 posttrigger_days: 10
 snr_threshold: 3.0
 fwhm_reduced_chi2_max: 5.0
