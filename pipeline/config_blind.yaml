@@ -53,6 +53,7 @@ blind_region:
 # exposures, plus single-epoch ones brighter than blind_single_epoch_snr_min (null = no such exception).
 blind_min_epochs: 1
 blind_single_epoch_snr_min: 3.0
+stage3_full_frame_cutouts: true
 
 # Paths (relative to project root)
 diff_root: "../diff_full" 

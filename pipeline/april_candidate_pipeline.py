@@ -1495,6 +1495,7 @@ def stage3_pretrigger_magnitude(
     min_valid_pixel: float = -5000.0,
     download_missing: bool = True,
     full_frames: bool = False,
+    full_frame_cutouts: dict | None = None,
     resume: bool = True,
 ):
     from ztf_downloads.ztf_search import metadata_search_batch, metadata_search_resumable
@@ -1853,7 +1854,63 @@ def stage3_pretrigger_magnitude(
             if not {"zg", "zr", "zi"}.issubset(post_filters):
                 download_post_needed[obj] = True
 
-    if download_needed or download_post_needed:
+    if (download_needed or download_post_needed) and full_frame_cutouts:
+        # Full-frame route: area-level metadata, each exposure downloaded once, cutouts made locally.
+        from ztf_downloads.full_frame_cutouts import FullFrameConfig, run_full_frame_cutouts
+
+        ff = dict(full_frame_cutouts)
+        cutout_root = ensure_dir(Path(ff.pop("cutout_root", out_dir / "cutouts")))
+        frame_cache = Path(ff.pop("frame_cache", out_dir / "full_frames"))
+        local_roots = [diff_root, *[Path(r) for r in ff.pop("local_roots", [])]]
+        target_rows = []
+        for obj in dict.fromkeys([*download_needed, *download_post_needed]):
+            if obj not in download_coord_lookup:
+                logging.warning("Could not find coordinates for object %s", obj)
+                continue
+            ra, dec = download_coord_lookup[obj]
+            obj_norm = normalize_object_id(obj)
+            target_rows.append(
+                {
+                    "object_id": obj,
+                    "row_label": str(final_rownum_map.get(obj_norm, obj_norm)),
+                    "ra": ra,
+                    "dec": dec,
+                    "need_pre": obj in download_needed,
+                    "need_post": obj in download_post_needed,
+                }
+            )
+        logging.info(
+            "Making missing pre/post-trigger cutouts from full frames for %s objects (%s pre, %s post)",
+            len(target_rows),
+            len(download_needed),
+            len(download_post_needed),
+        )
+        run_full_frame_cutouts(
+            pd.DataFrame(target_rows, columns=["object_id", "row_label", "ra", "dec", "need_pre", "need_post"]),
+            pre_window=(window_start, trigger),
+            post_window=(posttrigger_window_start, posttrigger_window_end),
+            cfg=FullFrameConfig(frame_cache=frame_cache, cutout_root=cutout_root, local_roots=local_roots, **ff),
+            work_dir=out_dir / "full_frame_meta",
+            parse_filefracday=_parse_filefracday_datetime,
+        )
+        diff_index = collect_diff_index(cutout_root)
+        if diff_index.empty:
+            work = pd.DataFrame(
+                {
+                    "image_path": pd.Series(dtype=str),
+                    "object_id": pd.Series(dtype=str),
+                    "obs_date": pd.Series(dtype="datetime64[ns]"),
+                    "filter": pd.Series(dtype=str),
+                    "ra": pd.Series(dtype=float),
+                    "dec": pd.Series(dtype=float),
+                }
+            )
+        else:
+            work = diff_index.copy()
+            work["object_id"] = work["object_id"].map(normalize_object_id)
+            work["obs_date"] = work["image_path"].map(_parse_obs_date)
+        work_by_object = {object_id: group for object_id, group in work.groupby("object_id", sort=False)}
+    elif download_needed or download_post_needed:
         logging.info(
             "Downloading missing pre/post-trigger images for %s objects (%s pre, %s post)",
             len(set(list(download_needed.keys()) + list(download_post_needed.keys()))),
@@ -3936,6 +3993,24 @@ def stage5_minor_planet_check(
     return candidates_df, matches_df
 
 
+def _full_frame_cutouts_config(config: dict, stage3_dir: Path) -> dict | None:
+    """Settings of stage 3's full-frame route (None = the old per-candidate IRSA cutouts)."""
+    if not bool(config.get("stage3_full_frame_cutouts", False)):
+        return None
+    cfg = {
+        "size_arcsec": float(config.get("cutout_size_arcsec", 240.0)),
+        "grid_step_deg": float(config.get("full_frame_grid_step_deg", 0.05)),
+        "max_frames": int(config.get("full_frame_max_frames", 3000)),
+        "download_workers": int(config.get("full_frame_download_workers", 4)),
+        "cutout_workers": int(config.get("full_frame_cutout_workers", 4)),
+        "frame_cache": resolve_cli_path(config.get("full_frame_cache", stage3_dir / "full_frames")),
+        "cutout_root": resolve_cli_path(config.get("stage3_cutout_root", stage3_dir / "cutouts")),
+    }
+    extra = config.get("full_frame_roots") or []
+    cfg["local_roots"] = [resolve_cli_path(r) for r in extra]
+    return cfg
+
+
 def stage6_ranking(out_root: Path, config: dict, trigger_datetime) -> pd.DataFrame:
     """Final A/B/C hierarchy of the stage-4 candidates (asteroids removed, stars penalised)."""
 
@@ -4118,6 +4193,7 @@ def main(argv: list[str] | None = None) -> int:
                 min_valid_pixel=float(config.get("min_valid_pixel", -5000.0)),
                 download_missing=bool(config.get("download_missing", True)),
                 full_frames=bool(config.get("blind_search", False)),
+                full_frame_cutouts=_full_frame_cutouts_config(config, out_root / "stage3"),
                 resume=resume,
             )
             logging.info("Stage3 complete: %s passing objects", len(stage3_objects_pass))
@@ -4243,6 +4319,7 @@ def main(argv: list[str] | None = None) -> int:
         min_valid_pixel=float(config.get("min_valid_pixel", -5000.0)),
         download_missing=bool(config.get("download_missing", True)),
         full_frames=bool(config.get("blind_search", False)),
+        full_frame_cutouts=_full_frame_cutouts_config(config, out_root / "stage3"),
         resume=resume,
     )
 

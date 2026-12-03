@@ -3,6 +3,16 @@ trigger_date: "2019-04-25"
 trigger_time: "08:18:05"
 trigger_label: "GW190425 trigger"
 lookback_days: 10
+# Stage 3 images: download each full frame once and cut the candidates out locally, instead of one
+# IRSA metadata query + one cutout request per candidate and exposure.  false = the old per-candidate route.
+stage3_full_frame_cutouts: true
+# full_frame_cache: "stage3_full_frames"   # where missing frames are saved (default <out_root>/stage3/full_frames)
+# full_frame_roots: ["../diff_full"]        # more folders with full diff frames to reuse (diff_root is always reused)
+full_frame_grid_step_deg: 0.05              # spacing of the metadata query points over the candidates' bounding box
+full_frame_max_frames: 3000                 # safety stop: more frames than this aborts before downloading
+full_frame_download_workers: 4
+full_frame_cutout_workers: 4
+cutout_size_arcsec: 240
 posttrigger_days: 10
 snr_threshold: 3.0
 fwhm_reduced_chi2_max: 5.0
